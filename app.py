@@ -6,6 +6,8 @@ from hashlib import sha256
 from collections import Counter, defaultdict
 import requests, re, time, os
 from bs4 import BeautifulSoup
+from openai import OpenAI
+import json
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'change-this-secret-before-production')
@@ -41,6 +43,15 @@ class Battle(db.Model):
     source_url = db.Column(db.Text, nullable=False)
     event_count = db.Column(db.Integer, default=0)
     analyzed_at = db.Column(db.DateTime, server_default=func.now(), onupdate=func.now())
+
+class BattleAnalysis(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    battle_id = db.Column(db.Integer, db.ForeignKey('battle.id'), nullable=False, unique=True, index=True)
+    summary = db.Column(db.Text, nullable=False, default='')
+    findings_json = db.Column(db.Text, nullable=False, default='[]')
+    quality_json = db.Column(db.Text, nullable=False, default='[]')
+    model = db.Column(db.String(80), nullable=False, default='')
+    created_at = db.Column(db.DateTime, server_default=func.now(), onupdate=func.now())
 
 class BattleParticipant(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -266,6 +277,78 @@ def save_battle(fight_id, title, url, events, participant_data):
     db.session.commit()
     return battle, True
 
+def analyze_battle_with_ai(battle):
+    """Create an evidence-grounded narrative from already parsed and stored events."""
+    api_key = os.environ.get('OPENAI_API_KEY', '').strip()
+    if not api_key:
+        return None, 'OPENAI_API_KEY не настроен. Бой сохранён без ИИ-анализа.'
+
+    existing = BattleAnalysis.query.filter_by(battle_id=battle.id).first()
+    if existing:
+        return existing, None
+
+    participants = (db.session.query(Player.display_name)
+        .join(BattleParticipant, BattleParticipant.player_id == Player.id)
+        .filter(BattleParticipant.battle_id == battle.id)
+        .order_by(Player.display_name.asc()).all())
+    events = (BattleEvent.query.filter_by(battle_id=battle.id)
+        .order_by(BattleEvent.id.asc()).limit(350).all())
+    event_rows = []
+    for i, e in enumerate(events, 1):
+        actor = Player.query.get(e.actor_id).display_name if e.actor_id else None
+        target = Player.query.get(e.target_id).display_name if e.target_id else None
+        event_rows.append({
+            'n': i, 'time': e.event_time, 'type': e.event_type,
+            'actor': actor, 'target': target, 'zone': e.zone,
+            'damage': e.damage, 'text': e.raw_text[:500]
+        })
+    payload = {
+        'fight_id': battle.fight_id,
+        'participants': [x[0] for x in participants],
+        'events_included': len(event_rows),
+        'events_total': BattleEvent.query.filter_by(battle_id=battle.id).count(),
+        'events': event_rows,
+    }
+    schema = {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {
+            'summary': {'type': 'string'},
+            'findings': {'type': 'array', 'items': {'type': 'string'}},
+            'quality_notes': {'type': 'array', 'items': {'type': 'string'}},
+        },
+        'required': ['summary', 'findings', 'quality_notes']
+    }
+    model = os.environ.get('OPENAI_MODEL', 'gpt-4.1-mini')
+    instructions = (
+        'Ты аналитик боёв браузерной игры TerraWars. Анализируй только переданные данные. '
+        'Не выдумывай события, мотивы, тактику или зоны. Учитывай, что распознанные события '
+        'могут быть неполными или ошибочными. Не называй событие подтверждённым попаданием, '
+        'если тип не hit. Для каждого численного вывода опирайся на переданные события. '
+        'Если событий больше, чем передано, явно укажи, что анализ охватывает только переданный набор. '
+        'Отмечай несоответствия и недостаток данных. Пиши по-русски, кратко и предметно.'
+    )
+    client = OpenAI(api_key=api_key, timeout=45.0, max_retries=1)
+    response = client.responses.create(
+        model=model,
+        instructions=instructions,
+        input='Проанализируй бой и верни вывод по заданной JSON-схеме. Данные боя:\n' + json.dumps(payload, ensure_ascii=False),
+        text={'format': {'type': 'json_schema', 'name': 'terrawars_battle_analysis', 'strict': True, 'schema': schema}},
+        max_output_tokens=1400,
+    )
+    if not response.output_text:
+        raise RuntimeError('OpenAI API вернул пустой ответ.')
+    result = json.loads(response.output_text)
+    analysis = BattleAnalysis(
+        battle_id=battle.id,
+        summary=result['summary'],
+        findings_json=json.dumps(result['findings'], ensure_ascii=False),
+        quality_json=json.dumps(result['quality_notes'], ensure_ascii=False),
+        model=model,
+    )
+    db.session.add(analysis)
+    db.session.commit()
+    return analysis, None
+
 def profile_stats(player):
     events = BattleEvent.query.filter((BattleEvent.actor_id == player.id) | (BattleEvent.target_id == player.id)).all()
     stats = Counter(); outgoing_zones = Counter(); incoming_zones = Counter(); damage_out = 0; damage_in = 0; heals = Counter(); items = Counter()
@@ -293,9 +376,16 @@ def index():
             fight_id, title, events, pages, participants = parse_battle(url)
             if not events: raise ValueError('Страницы загрузились, но анализатор пока не распознал события журнала.')
             battle, created = save_battle(fight_id, title, url, events, participants)
-            result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id}
+            ai_error = None
+            try:
+                ai_analysis, ai_error = analyze_battle_with_ai(battle)
+            except Exception as ai_exc:
+                db.session.rollback()
+                ai_error = f'ИИ-анализ не выполнен: {str(ai_exc)[:240]}'
+            result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id, 'ai_ready': bool(ai_analysis) if 'ai_analysis' in locals() else False}
             if not created: flash('Этот бой уже есть в общей базе. Повторно статистика не начислялась.', 'info')
             else: flash('Бой добавлен в общую базу. Профили участников обновлены.', 'success')
+            if ai_error: flash(ai_error, 'info')
         except Exception as e:
             db.session.rollback(); error = str(e)
     recent = Battle.query.order_by(Battle.id.desc()).limit(8).all()
@@ -322,7 +412,23 @@ def player_detail(player_id):
 def battle_detail(battle_id):
     battle = Battle.query.get_or_404(battle_id)
     events = BattleEvent.query.filter_by(battle_id=battle.id).order_by(BattleEvent.id.asc()).all()
-    return render_template('battle.html', battle=battle, events=events)
+    analysis = BattleAnalysis.query.filter_by(battle_id=battle.id).first()
+    return render_template('battle.html', battle=battle, events=events, analysis=analysis)
+
+@app.route('/battle/<int:battle_id>/analyze', methods=['POST'])
+def battle_analyze(battle_id):
+    battle = Battle.query.get_or_404(battle_id)
+    try:
+        old = BattleAnalysis.query.filter_by(battle_id=battle.id).first()
+        if old:
+            db.session.delete(old); db.session.flush()
+        analysis, error = analyze_battle_with_ai(battle)
+        if error: flash(error, 'error')
+        else: flash('ИИ-анализ боя готов.', 'success')
+    except Exception as exc:
+        db.session.rollback()
+        flash(f'Не удалось выполнить ИИ-анализ: {str(exc)[:240]}', 'error')
+    return redirect(url_for('battle_detail', battle_id=battle.id))
 
 @app.route('/health')
 def health(): return {'status': 'ok'}
