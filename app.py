@@ -102,29 +102,31 @@ def make_page_url(base_url, start):
     return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q, doseq=True), p.fragment))
 
 def extract_participants(soup):
-    """Extract the roster from the dedicated Участники block in fight_info.php.
+    """Find roster identities from getUserInfo calls, without relying on headings.
 
-    The game renders roster rows with JavaScript getUserInfo(login, level,
-    private, clanLogo) calls. We isolate the HTML between the roster heading
-    and the Ход боя heading, then read every call in that block. This avoids
-    mistaking combat-log names for participants and does not impose the old
-    overly narrow 2..24 ASCII/Cyrillic nickname rule.
+    TerraWars may change the visible heading/table wrappers. The game-specific
+    getUserInfo(login, level, ...) calls are a stronger roster signal, so we
+    inspect the roster section first and then the whole document as a fallback.
     """
     participants = {}
     call_re = re.compile(
         r"(?:opener\s*\.\s*top\s*\.\s*)?(?:top\s*\.\s*)?getUserInfo\s*\(\s*"
-        r"(['\"])(.*?)\1\s*,\s*(['\"]?)(\d+)\3\s*,\s*([^,]+?)\s*,\s*"
-        r"(['\"])(.*?)\6\s*\)", re.I | re.S
+        r"(['\"])((?:\\.|(?!\1).)*)\1\s*,\s*(['\"]?)(\d+)\3\s*,\s*([^,]+?)\s*,\s*"
+        r"(['\"])((?:\\.|(?!\6).)*)\6\s*\)", re.I | re.S
     )
+    heading_texts = [clean(h.get_text(' ', strip=True)) for h in soup.find_all(['td','th','h1','h2','h3','b','strong'])]
+    roster_heading = next((h for h in soup.find_all(['td','th','h1','h2','h3','b','strong'])
+                           if clean(h.get_text(' ', strip=True)).casefold() in ('участники','состав боя','команды')), None)
+    log_heading = next((h for h in soup.find_all(['td','th','h1','h2','h3','b','strong'])
+                        if clean(h.get_text(' ', strip=True)).casefold() == 'ход боя'), None)
 
-    headings = soup.find_all(['td', 'th', 'h1', 'h2', 'h3'])
-    roster_heading = next((h for h in headings if clean(h.get_text(' ', strip=True)).casefold() == 'участники'), None)
-    log_heading = next((h for h in headings if clean(h.get_text(' ', strip=True)).casefold() == 'ход боя'), None)
+    def unescape_js(value):
+        value = value.replace(r'\/', '/').replace(r'\"', '"').replace(r"\'", "'")
+        value = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), value)
+        return value.replace(r'\\', '\\')
 
     def valid_roster_nick(value):
-        value = clean(html_unescape(unquote(value or '')))
-        # Names are sourced from the roster's explicit getUserInfo call, so
-        # permit spaces and punctuation while rejecting empty/control strings.
+        value = clean(html_unescape(unquote(unescape_js(value or ''))))
         if not value or len(value) > 64 or not re.search(r'[A-Za-zА-Яа-яЁё0-9]', value):
             return None
         if any(ord(ch) < 32 for ch in value):
@@ -132,14 +134,13 @@ def extract_participants(soup):
         return value
 
     def add_from(fragment, team=None):
-        for m in call_re.finditer(str(fragment)):
+        fragment = str(fragment)
+        for m in call_re.finditer(fragment):
             name = valid_roster_nick(m.group(2))
             if not name:
                 continue
-            try:
-                level = int(m.group(4))
-            except (TypeError, ValueError):
-                level = None
+            try: level = int(m.group(4))
+            except (TypeError, ValueError): level = None
             key = name.casefold()
             old = participants.get(key, {})
             participants[key] = {
@@ -148,38 +149,58 @@ def extract_participants(soup):
                 'team': old.get('team') if old.get('team') is not None else team,
             }
 
+    # First try the semantic section, regardless of exact surrounding tags.
     if roster_heading is not None:
-        # Work with source between headings, regardless of whether the roster
-        # cells are direct siblings or nested in a table.
-        start = str(roster_heading)
-        end = str(log_heading) if log_heading is not None else ''
-        source = str(soup)
-        a = source.find(start)
-        b = source.find(end, a + len(start)) if end else -1
-        if a >= 0:
-            fragment = source[a + len(start):b if b > a else len(source)]
-            fragment_soup = BeautifulSoup(fragment, 'html.parser')
-            rows = fragment_soup.find_all('tr')
-            roster_row = rows[0] if rows else fragment_soup
-            cells = roster_row.find_all('td', recursive=False)
-            if len(cells) >= 2:
-                add_from(cells[0], 1)
-                add_from(cells[1], 2)
-            else:
-                # Preserve the exact roster scope even when markup is unusual.
-                add_from(fragment_soup, None)
-
-    # Fallback: use only script calls before the log heading, never nicknames
-    # inferred from action text. Useful when the table markup differs.
-    if not participants and roster_heading is not None:
-        parent = roster_heading.find_parent('table') or roster_heading.parent
+        parent = roster_heading.find_parent(['table','div']) or roster_heading.parent
         if parent:
-            add_from(parent, None)
-    return list(participants.values())
+            add_from(parent)
+        if log_heading is not None:
+            source = str(soup)
+            a = source.find(str(roster_heading))
+            b = source.find(str(log_heading), a + 1) if a >= 0 else -1
+            if a >= 0:
+                add_from(source[a:b if b > a else len(source)])
+
+    # Fallback for layouts where the roster heading is absent/renamed.
+    # getUserInfo is the game's roster-rendering function; combat log text
+    # itself is not used to invent player identities.
+    if not participants:
+        add_from(soup)
+
+    # Infer sides from calls located in separate table cells where possible.
+    # Keep identities even if team markup cannot be confidently inferred.
+    if participants:
+        source = str(soup)
+        cell_groups = []
+        for cell in soup.find_all(['td','th']):
+            found = []
+            for m in call_re.finditer(str(cell)):
+                nick = valid_roster_nick(m.group(2))
+                if nick and nick.casefold() not in found:
+                    found.append(nick.casefold())
+            if found:
+                cell_groups.append(found)
+        if len(cell_groups) >= 2:
+            # Typical team roster is rendered in two adjacent cells.
+            for team_no, group in enumerate(cell_groups[:2], 1):
+                for key in group:
+                    if key in participants and participants[key].get('team') is None:
+                        participants[key]['team'] = team_no
+
+    call_count = len(list(call_re.finditer(str(soup))))
+    diagnostics = {
+        'roster_heading_found': roster_heading is not None,
+        'log_heading_found': log_heading is not None,
+        'getuserinfo_calls': call_count,
+        'participant_names': [x['name'] for x in participants.values()],
+        'table_count': len(soup.find_all('table')),
+        'heading_samples': [x for x in heading_texts if x][:20],
+    }
+    return list(participants.values()), diagnostics
 
 def parse_page(html):
     soup = BeautifulSoup(html, 'html.parser')
-    participants = extract_participants(soup)
+    participants, roster_diagnostics = extract_participants(soup)
     events, current_time = [], ''
     # The real fight log is rendered as <td class="hit"> with one direct
     # child <span> per action. Do not collect parent div/td text: that merges
@@ -228,7 +249,12 @@ def parse_page(html):
                 'damage': int(damage_match.group(1)) if damage_match else None,
                 'amount': None, 'item': None,
             })
-    return soup, events, participants
+    return soup, events, participants, roster_diagnostics
+
+class BattleParseError(ValueError):
+    def __init__(self, message, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
 
 def parse_battle(url):
     p = urlparse(url)
@@ -253,6 +279,7 @@ def parse_battle(url):
     all_events = []
     participants = {}
     pages_read = 0
+    page_diagnostics = []
     title = f'Бой #{fight_id}'
 
     while pending and pages_read < 100:
@@ -264,7 +291,9 @@ def parse_battle(url):
             html = first_html if start == original_start else get_page(make_page_url(url, start), session)
         except requests.RequestException as exc:
             raise ValueError(f'Не удалось загрузить страницу боя start={start}: {exc}')
-        soup, page_events, page_participants = parse_page(html)
+        soup, page_events, page_participants, roster_diag = parse_page(html)
+        roster_diag.update({'start': start, 'html_bytes': len(html.encode('utf-8')), 'events': len(page_events)})
+        page_diagnostics.append(roster_diag)
         pages_read += 1
 
         for person in page_participants:
@@ -300,7 +329,19 @@ def parse_battle(url):
         raise ValueError('Не удалось проверить все страницы боя: превышен лимит 100 страниц. Бой не сохранён частично.')
     if not pages_read:
         raise ValueError('Не удалось загрузить страницы боя.')
-    return fight_id, title, all_events, pages_read, list(participants.values())
+    diagnostics = {
+        'pages': page_diagnostics,
+        'pages_read': pages_read,
+        'participant_count': len(participants),
+        'participant_names': [x['name'] for x in participants.values()],
+        'event_count': len(all_events),
+    }
+    if len(participants) < 2:
+        raise BattleParseError(
+            'Страницы боя загружены, но состав не распознан. Диагностика ниже покажет, были ли в HTML вызовы getUserInfo и какие заголовки/таблицы найдены.',
+            diagnostics
+        )
+    return fight_id, title, all_events, pages_read, list(participants.values()), diagnostics
 
 def classify_event(ev):
     """Use identities and event markers extracted from the original HTML."""
@@ -476,8 +517,8 @@ def index():
     result = None; error = None; url = request.form.get('battle_url', '').strip()
     if request.method == 'POST':
         try:
-            fight_id, title, events, pages, participants = parse_battle(url)
-            if not events: raise ValueError('Страницы загрузились, но анализатор пока не распознал события журнала.')
+            fight_id, title, events, pages, participants, diagnostics = parse_battle(url)
+            if not events: raise BattleParseError('Страницы и состав загружены, но анализатор не распознал события журнала.', diagnostics)
             battle, created = save_battle(fight_id, title, url, events, participants)
             ai_error = None
             try:
@@ -485,14 +526,15 @@ def index():
             except Exception as ai_exc:
                 db.session.rollback()
                 ai_error = f'ИИ-анализ не выполнен: {str(ai_exc)[:240]}'
-            result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id, 'ai_ready': bool(ai_analysis) if 'ai_analysis' in locals() else False}
+            result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id, 'ai_ready': bool(ai_analysis) if 'ai_analysis' in locals() else False, 'diagnostics': diagnostics}
             if not created: flash('Бой обновлён: участники и события перечитаны. Повторных записей не создано.', 'success')
             else: flash('Бой добавлен в общую базу. Профили участников обновлены.', 'success')
             if ai_error: flash(ai_error, 'info')
         except Exception as e:
             db.session.rollback(); error = str(e)
+            diagnostics = getattr(e, 'diagnostics', None)
     recent = Battle.query.order_by(Battle.id.desc()).limit(8).all()
-    return render_template('index.html', result=result, error=error, url=url, recent=recent, player_count=Player.query.count(), battle_count=Battle.query.count())
+    return render_template('index.html', result=result, error=error, diagnostics=locals().get('diagnostics'), url=url, recent=recent, player_count=Player.query.count(), battle_count=Battle.query.count())
 
 @app.route('/players')
 def players():
