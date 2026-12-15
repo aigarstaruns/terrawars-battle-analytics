@@ -100,19 +100,26 @@ def make_page_url(base_url, start):
     return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q, doseq=True), p.fragment))
 
 def extract_participants(soup):
-    """Read participants from the explicit team tables' getUserInfo() calls."""
+    """Extract roster from scripts and visible combat-log nick elements."""
     participants = {}
     call_re = re.compile(
         r'''getUserInfo\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"'](\d+)[\"'].*?\s*,\s*[\"']([12])[\"']\s*,\s*[\"']([^\"']*)[\"']''', re.I | re.S)
     for script in soup.find_all('script'):
         source = script.string or script.get_text() or ''
         for match in call_re.finditer(source):
-            name, level, team, fullnick = match.groups()
+            name, level, team, _fullnick = match.groups()
             name = clean(name)
             if valid_player_name(name):
                 participants[name.casefold()] = {'name': name, 'level': int(level), 'team': int(team)}
-    return list(participants.values())
 
+    # The log itself is a second source of participant identities. Only accept
+    # explicit nick markup, never arbitrary words from event prose.
+    for node in soup.select('td.hit span span[class*="cnick"], td.hit span[class*="cnick"]'):
+        bold = node.find('b')
+        name = clean(bold.get_text(' ', strip=True) if bold else node.get_text(' ', strip=True))
+        if valid_player_name(name):
+            participants.setdefault(name.casefold(), {'name': name, 'level': None, 'team': None})
+    return list(participants.values())
 
 def parse_page(html):
     soup = BeautifulSoup(html, 'html.parser')
@@ -173,41 +180,71 @@ def parse_battle(url):
     fight_id = q.get('fight_id', [None])[0]
     if p.scheme != 'https' or p.hostname != 'terrawars.ru' or p.port not in (None, 443) or not fight_id or not re.fullmatch(r'\d+', fight_id) or p.path != '/fight2_info.php':
         raise ValueError('Нужна HTTPS-ссылка вида https://terrawars.ru/fight2_info.php?fight_id=...')
-    session = requests.Session(); session.headers.update({'User-Agent': UA})
-    first_html = get_page(url, session)
-    first_soup, _, participants = parse_page(first_html)
+
+    session = requests.Session()
+    session.headers.update({'User-Agent': UA})
     original_start = int(q.get('start', ['0'])[0])
-    offsets = {0, original_start}
-    for a in first_soup.select('a[href]'):
-        href = a.get('href', '')
-        if 'fight2_info.php' in href and 'fight_id' in href:
-            full = requests.compat.urljoin(url, href); qs = parse_qs(urlparse(full).query)
-            if qs.get('fight_id', [None])[0] == fight_id:
-                try: offsets.add(int(qs.get('start', ['0'])[0]))
-                except ValueError: pass
-    all_events, pages_read, empty_streak = [], 0, 0
-    for start in sorted(offsets):
+    first_html = get_page(url, session)
+    first_soup = BeautifulSoup(first_html, 'html.parser')
+
+    # Crawl pagination links from EVERY page, not just the first one. Some
+    # fights expose later offsets only through intermediate pages.
+    pending = [original_start]
+    if original_start != 0:
+        pending.append(0)
+    queued = set(pending)
+    visited = set()
+    all_events = []
+    participants = {}
+    pages_read = 0
+    title = f'Бой #{fight_id}'
+
+    while pending and pages_read < 100:
+        start = pending.pop(0)
+        if start in visited:
+            continue
+        visited.add(start)
         try:
             html = first_html if start == original_start else get_page(make_page_url(url, start), session)
-            _, ev, page_participants = parse_page(html); pages_read += 1
-            if page_participants:
-                known = {x['name'].casefold(): x for x in participants}
-                known.update({x['name'].casefold(): x for x in page_participants})
-                participants = list(known.values())
-            if ev: all_events.extend(ev); empty_streak = 0
-            else: empty_streak += 1
-            if empty_streak >= 2 and start >= 40: break
-            time.sleep(0.1)
         except requests.RequestException:
             continue
-    # Preserve repeated identical actions: in a combat log they may be
-    # separate turns, not duplicates. Only offsets actually linked by the page
-    # are requested, avoiding speculative page fetches.
-    deduped = all_events
-    title_text = clean(first_soup.get_text(' ', strip=True))
-    m = re.search(r'ИСТОРИЯ БОЯ:\s*#?(\d+)\s*(.*?)(?:Начало боя:|$)', title_text, re.I)
-    title = m.group(2).strip() if m else f'Бой #{fight_id}'
-    return fight_id, title, deduped, pages_read, participants
+        soup, page_events, page_participants = parse_page(html)
+        pages_read += 1
+
+        for person in page_participants:
+            key = person['name'].casefold()
+            old = participants.get(key, {})
+            participants[key] = {**old, **{k: v for k, v in person.items() if v is not None}}
+        all_events.extend(page_events)
+
+        title_text = clean(soup.get_text(' ', strip=True))
+        m = re.search(r'ИСТОРИЯ БОЯ:\s*#?(\d+)\s*(.*?)(?:Начало боя:|$)', title_text, re.I)
+        if m and m.group(2).strip():
+            title = m.group(2).strip()
+
+        for a in soup.select('a[href]'):
+            href = a.get('href', '')
+            full = requests.compat.urljoin(url, href)
+            link = urlparse(full)
+            if link.scheme != 'https' or link.hostname != 'terrawars.ru' or link.path != '/fight2_info.php':
+                continue
+            qs = parse_qs(link.query)
+            if qs.get('fight_id', [None])[0] != fight_id:
+                continue
+            try:
+                offset = int(qs.get('start', ['0'])[0])
+            except (TypeError, ValueError):
+                continue
+            if offset not in visited and offset not in queued:
+                pending.append(offset)
+                queued.add(offset)
+        time.sleep(0.08)
+
+    if pending:
+        raise ValueError('Не удалось проверить все страницы боя: превышен лимит 100 страниц. Бой не сохранён частично.')
+    if not pages_read:
+        raise ValueError('Не удалось загрузить страницы боя.')
+    return fight_id, title, all_events, pages_read, list(participants.values())
 
 def classify_event(ev):
     """Use identities and event markers extracted from the original HTML."""
@@ -234,10 +271,20 @@ def get_or_create_player(name):
 
 def save_battle(fight_id, title, url, events, participant_data):
     battle = Battle.query.filter_by(fight_id=str(fight_id)).first()
-    if battle:
-        return battle, False
-    battle = Battle(fight_id=str(fight_id), title=title[:255], source_url=url, event_count=len(events))
-    db.session.add(battle); db.session.flush()
+    created = battle is None
+    if battle is None:
+        battle = Battle(fight_id=str(fight_id), title=title[:255], source_url=url, event_count=len(events))
+        db.session.add(battle)
+        db.session.flush()
+    else:
+        # Re-import repairs incomplete historical imports instead of silently
+        # returning stale participant/event rows. Delete dependent rows first.
+        BattleAnalysis.query.filter_by(battle_id=battle.id).delete(synchronize_session=False)
+        BattleEvent.query.filter_by(battle_id=battle.id).delete(synchronize_session=False)
+        BattleParticipant.query.filter_by(battle_id=battle.id).delete(synchronize_session=False)
+        battle.title = title[:255]
+        battle.source_url = url
+        battle.event_count = len(events)
     participants = set()
     for participant in participant_data:
         player = get_or_create_player(participant.get('name'))
@@ -275,7 +322,7 @@ def save_battle(fight_id, title, url, events, participant_data):
     for pid in participants:
         db.session.add(BattleParticipant(battle_id=battle.id, player_id=pid))
     db.session.commit()
-    return battle, True
+    return battle, created
 
 def analyze_battle_with_ai(battle):
     """Create an evidence-grounded narrative from already parsed and stored events."""
@@ -383,7 +430,7 @@ def index():
                 db.session.rollback()
                 ai_error = f'ИИ-анализ не выполнен: {str(ai_exc)[:240]}'
             result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id, 'ai_ready': bool(ai_analysis) if 'ai_analysis' in locals() else False}
-            if not created: flash('Этот бой уже есть в общей базе. Повторно статистика не начислялась.', 'info')
+            if not created: flash('Бой обновлён: участники и события перечитаны. Повторных записей не создано.', 'success')
             else: flash('Бой добавлен в общую базу. Профили участников обновлены.', 'success')
             if ai_error: flash(ai_error, 'info')
         except Exception as e:
@@ -413,7 +460,9 @@ def battle_detail(battle_id):
     battle = Battle.query.get_or_404(battle_id)
     events = BattleEvent.query.filter_by(battle_id=battle.id).order_by(BattleEvent.id.asc()).all()
     analysis = BattleAnalysis.query.filter_by(battle_id=battle.id).first()
-    return render_template('battle.html', battle=battle, events=events, analysis=analysis)
+    findings = json.loads(analysis.findings_json or '[]') if analysis else []
+    quality_notes = json.loads(analysis.quality_json or '[]') if analysis else []
+    return render_template('battle.html', battle=battle, events=events, analysis=analysis, findings=findings, quality_notes=quality_notes)
 
 @app.route('/battle/<int:battle_id>/analyze', methods=['POST'])
 def battle_analyze(battle_id):
