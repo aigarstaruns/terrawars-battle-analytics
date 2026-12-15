@@ -25,6 +25,8 @@ HEAL_RE = re.compile(r"почувствовал эффект\s+(.+?)\s*\+(\d+)\s
 BOOST_GOT_RE = re.compile(r"^(.+?)\s+получил усиление\s+(.+?)(?:\.\s*Длительность|$)", re.I)
 BOOST_USE_RE = re.compile(r"^(.+?)\s+принял\s+(.+?)\s*$", re.I)
 ZONE_RE = r"голову|голова|грудь|корпус|живот|пах|ноги|ногу|ниже пояса"
+# Safety gate: never turn arbitrary fragments of battle text into player records.
+PLAYER_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9_-]{2,24}$")
 
 class Player(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -183,8 +185,12 @@ def classify_event(ev):
         result.update(type='dodge', actor=clean(dodge.group(1))); return result
     return result
 
-def get_or_create_player(name):
+def valid_player_name(name):
     name = clean(name or '')
+    return name if PLAYER_NAME_RE.fullmatch(name) else None
+
+def get_or_create_player(name):
+    name = valid_player_name(name)
     if not name: return None
     key = name.casefold()
     player = Player.query.filter_by(name=key).first()
@@ -199,14 +205,28 @@ def save_battle(fight_id, title, url, events):
     battle = Battle(fight_id=str(fight_id), title=title[:255], source_url=url, event_count=len(events))
     db.session.add(battle); db.session.flush()
     participants = set()
+    accepted_events = 0
     for ev in events:
         item = classify_event(ev)
-        actor = get_or_create_player(item['actor'])
-        target = get_or_create_player(item['target'])
+        # Reject the whole event if a supposed participant is actually a sentence fragment.
+        actor_name = valid_player_name(item['actor'])
+        target_name = valid_player_name(item['target'])
+        if item['actor'] and not actor_name:
+            item.update(type='other', actor=None, target=None, zone=None, damage=None, amount=None, item=None)
+        elif item['target'] and not target_name:
+            item.update(type='other', actor=None, target=None, zone=None, damage=None, amount=None, item=None)
+        actor = get_or_create_player(actor_name)
+        target = get_or_create_player(target_name)
+        if actor or target:
+            accepted_events += 1
         for p in (actor, target):
             if p: participants.add(p.id)
         key = sha256((ev.get('time', '') + '\0' + ev['text']).encode('utf-8')).hexdigest()
         db.session.add(BattleEvent(battle_id=battle.id, event_key=key, event_time=ev.get('time', ''), raw_text=ev['text'], event_type=item['type'], actor_id=actor.id if actor else None, target_id=target.id if target else None, zone=item['zone'], damage=item['damage'], amount=item['amount'], item_name=item['item']))
+    # Fail closed: a battle with no safely identified participants must not pollute the shared DB.
+    if len(participants) < 2 or accepted_events == 0:
+        db.session.rollback()
+        raise ValueError('Не удалось безопасно определить обоих участников боя. Ничего не сохранено. Нужна проверка HTML журнала и адаптация парсера.')
     for pid in participants:
         db.session.add(BattleParticipant(battle_id=battle.id, player_id=pid))
     db.session.commit()
