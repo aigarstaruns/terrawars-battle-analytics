@@ -265,23 +265,34 @@ def parse_page(html):
             damage_match = DAMAGE_RE.search(damage_node.get_text(' ', strip=True)) if damage_node else None
             marker_classes = {c.lower() for c in action.select('font, span') for c in c.get('class', [])}
             marker_classes.update(c.lower() for c in action.find_all(class_=True) for c in c.get('class', []))
-            if damage_match:
-                event_type = 'hit'
-            elif action.select_one('.block'):
+            # A combat log row describes the ATTACKER's action and its outcome.
+            # A block/dodge is still an attempted strike: it must count for the
+            # attacker, while the defender receives a separate defensive stat.
+            lower_raw = raw.casefold()
+            classes_all = {c.casefold() for node in action.find_all(True) for c in node.get('class', [])}
+            has_block = bool(action.select_one('.block')) or any('block' in c for c in classes_all)
+            has_dodge = bool(action.select_one('.evade')) or any(k in c for c in classes_all for k in ('evade', 'dodge'))
+            has_strike = bool(damage_match) or bool(action.select_one('.strike')) or any('strike' in c for c in classes_all)
+            combat_words = ('удар', 'атак', 'бьёт', 'бьет', 'нанёс', 'нанес', 'промах', 'уклони', 'заблок', 'отразил', 'метил', 'зарядил', 'попытался', 'рванулся', 'пробил')
+            zone_match = re.search(r'(' + ZONE_RE + r')', raw, re.I)
+            is_combat = has_strike or has_block or has_dodge or any(word in lower_raw for word in combat_words)
+            if has_block:
                 event_type = 'block'
-            elif action.select_one('.evade'):
+            elif has_dodge:
                 event_type = 'dodge'
-            elif any(word in raw.lower() for word in ('метил', 'зарядил', 'попытался', 'рванулся', 'пробил')):
+            elif damage_match:
+                event_type = 'hit'
+            elif is_combat and len(names) >= 2:
                 event_type = 'attack_attempt'
-            elif 'проиграл бой' in raw.lower() or 'победил' in raw.lower():
+            elif 'проиграл бой' in lower_raw or 'победил' in lower_raw:
                 event_type = 'result'
             else:
                 event_type = 'other'
-            zone_match = re.search(r'(' + ZONE_RE + r')', raw, re.I)
+            # Names are kept in journal order: first is the acting attacker,
+            # second is the opponent. For block/dodge, outcome belongs to the
+            # defender, but the attempted attack still belongs to name[0].
             actor_name = names[0] if names else None
             target_name = names[1] if len(names) > 1 else None
-            if event_type in ('block', 'dodge') and len(names) > 1:
-                actor_name, target_name = names[1], names[0]
             events.append({
                 'time': current_time, 'text': raw, 'actor': actor_name,
                 'target': target_name,
@@ -539,9 +550,10 @@ def profile_stats(player):
     for e in events:
         if e.actor_id == player.id:
             stats[e.event_type] += 1
+            if e.event_type in ('hit', 'block', 'dodge', 'attack_attempt'):
+                stats['attack_total'] += 1
+                if e.zone: outgoing_zones[e.zone] += 1
             if e.event_type == 'hit' and e.damage is not None: damage_out += e.damage
-            if e.event_type == 'attack_attempt' and e.zone: outgoing_zones[e.zone] += 1
-            if e.event_type == 'hit' and e.zone: outgoing_zones[e.zone] += 1
             if e.event_type == 'heal' and e.amount is not None: heals[e.item_name or 'Лечение'] += e.amount
             if e.event_type in ('consumable', 'boost_received') and e.item_name: items[e.item_name] += 1
         if e.target_id == player.id:
@@ -549,6 +561,10 @@ def profile_stats(player):
                 stats['received_hit'] += 1
                 if e.damage is not None: damage_in += e.damage
                 if e.zone: incoming_zones[e.zone] += 1
+            elif e.event_type == 'block':
+                stats['blocks_placed'] += 1
+            elif e.event_type == 'dodge':
+                stats['dodges_made'] += 1
     battle_count = BattleParticipant.query.filter_by(player_id=player.id).count()
     return {'events': stats, 'outgoing_zones': outgoing_zones, 'incoming_zones': incoming_zones, 'damage_out': damage_out, 'damage_in': damage_in, 'heals': heals, 'items': items, 'battle_count': battle_count}
 
@@ -597,10 +613,13 @@ def player_detail(player_id):
     # silently disappearing from the profile.
     action_rows = []
     for battle in battles:
-        rows = (BattleEvent.query.filter_by(battle_id=battle.id, actor_id=player.id)
+        rows = (BattleEvent.query.filter(
+                    BattleEvent.battle_id == battle.id,
+                    (BattleEvent.actor_id == player.id) | (BattleEvent.target_id == player.id))
                 .order_by(BattleEvent.id.asc()).all())
         for event in rows:
-            action_rows.append({'battle': battle, 'event': event})
+            role = 'Атаковал' if event.actor_id == player.id else 'Защищался'
+            action_rows.append({'battle': battle, 'event': event, 'role': role})
     action_type_counts = Counter(row['event'].event_type for row in action_rows)
     return render_template('player.html', player=player, stats=stats, battles=battles,
                            action_rows=action_rows, action_type_counts=action_type_counts)
