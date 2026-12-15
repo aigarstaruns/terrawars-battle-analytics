@@ -100,25 +100,57 @@ def make_page_url(base_url, start):
     return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q, doseq=True), p.fragment))
 
 def extract_participants(soup):
-    """Extract roster from scripts and visible combat-log nick elements."""
+    """Read players from the dedicated 'Участники' section, not the combat log.
+
+    fight_info.php prints the roster immediately after the 'Участники' heading.
+    In team fights it renders two cells (team 1 / team 2); in other fights it
+    renders one cell. Each roster entry is emitted as a getUserInfo call.
+    """
     participants = {}
     call_re = re.compile(
-        r'''getUserInfo\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"'](\d+)[\"'].*?\s*,\s*[\"']([12])[\"']\s*,\s*[\"']([^\"']*)[\"']''', re.I | re.S)
-    for script in soup.find_all('script'):
-        source = script.string or script.get_text() or ''
-        for match in call_re.finditer(source):
-            name, level, team, _fullnick = match.groups()
-            name = clean(name)
-            if valid_player_name(name):
-                participants[name.casefold()] = {'name': name, 'level': int(level), 'team': int(team)}
+        r"""(?:getUserInfo|top\.getUserInfo)\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"']?(\d+)[\"']?\s*,\s*(?:[\"']?[01][\"']?)\s*,\s*[\"']([^\"']*)[\"']""",
+        re.I | re.S,
+    )
 
-    # The log itself is a second source of participant identities. Only accept
-    # explicit nick markup, never arbitrary words from event prose.
-    for node in soup.select('td.hit span span[class*="cnick"], td.hit span[class*="cnick"]'):
-        bold = node.find('b')
-        name = clean(bold.get_text(' ', strip=True) if bold else node.get_text(' ', strip=True))
-        if valid_player_name(name):
-            participants.setdefault(name.casefold(), {'name': name, 'level': None, 'team': None})
+    def collect(container, team=None):
+        if container is None:
+            return
+        for match in call_re.finditer(str(container)):
+            name, level, _clan_logo = match.groups()
+            name = clean(name)
+            if not valid_player_name(name):
+                continue
+            key = name.casefold()
+            old = participants.get(key, {})
+            participants[key] = {
+                'name': old.get('name', name),
+                'level': old.get('level') or int(level),
+                'team': old.get('team') if old.get('team') is not None else team,
+            }
+
+    heading = None
+    for node in soup.select('td.h2, th, h1, h2, h3'):
+        if clean(node.get_text(' ', strip=True)).casefold() == 'участники':
+            heading = node
+            break
+
+    if heading is not None:
+        heading_row = heading.find_parent('tr')
+        roster_row = heading_row.find_next_sibling('tr') if heading_row else None
+        if roster_row is not None:
+            cells = roster_row.find_all('td', recursive=False)
+            if len(cells) >= 2:
+                collect(cells[0], 1)
+                collect(cells[1], 2)
+            elif cells:
+                collect(cells[0], None)
+            else:
+                collect(roster_row, None)
+
+    # Alternate layouts may not have the same table structure. Still only
+    # accept explicit roster-style getUserInfo calls, never log nicknames.
+    if not participants:
+        collect(soup, None)
     return list(participants.values())
 
 def parse_page(html):
