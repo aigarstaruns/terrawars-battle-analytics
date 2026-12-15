@@ -591,7 +591,19 @@ def players():
 def player_detail(player_id):
     player = Player.query.get_or_404(player_id); stats = profile_stats(player)
     battles = (db.session.query(Battle).join(BattleParticipant, Battle.id == BattleParticipant.battle_id).filter(BattleParticipant.player_id == player.id).order_by(Battle.id.desc()).all())
-    return render_template('player.html', player=player, stats=stats, battles=battles)
+    # Show every journal row attributed to this player as the actor. This is
+    # deliberately separate from the narrower attack counter: unclassified
+    # rows must remain visible so parser misses can be diagnosed instead of
+    # silently disappearing from the profile.
+    action_rows = []
+    for battle in battles:
+        rows = (BattleEvent.query.filter_by(battle_id=battle.id, actor_id=player.id)
+                .order_by(BattleEvent.id.asc()).all())
+        for event in rows:
+            action_rows.append({'battle': battle, 'event': event})
+    action_type_counts = Counter(row['event'].event_type for row in action_rows)
+    return render_template('player.html', player=player, stats=stats, battles=battles,
+                           action_rows=action_rows, action_type_counts=action_type_counts)
 
 @app.route('/battle/<int:battle_id>')
 def battle_detail(battle_id):
