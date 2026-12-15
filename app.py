@@ -109,10 +109,12 @@ def extract_participants(soup):
     inspect the roster section first and then the whole document as a fallback.
     """
     participants = {}
+    # Capture the two stable arguments only (login and level). The remaining
+    # arguments vary between game versions and may contain nested JS strings.
     call_re = re.compile(
         r"(?:opener\s*\.\s*top\s*\.\s*)?(?:top\s*\.\s*)?getUserInfo\s*\(\s*"
-        r"(['\"])((?:\\.|(?!\1).)*)\1\s*,\s*(['\"]?)(\d+)\3\s*,\s*([^,]+?)\s*,\s*"
-        r"(['\"])((?:\\.|(?!\6).)*)\6\s*\)", re.I | re.S
+        r"(['\"])((?:\\.|.)*?)\1\s*,\s*(['\"])(\d+)\3",
+        re.I | re.S
     )
     heading_texts = [clean(h.get_text(' ', strip=True)) for h in soup.find_all(['td','th','h1','h2','h3','b','strong'])]
     roster_heading = next((h for h in soup.find_all(['td','th','h1','h2','h3','b','strong'])
@@ -187,7 +189,40 @@ def extract_participants(soup):
                     if key in participants and participants[key].get('team') is None:
                         participants[key]['team'] = team_no
 
-    call_count = len(list(call_re.finditer(str(soup))))
+    source_html = str(soup)
+    call_count = len(list(call_re.finditer(source_html)))
+
+    # Secondary extraction: some cached/rewritten responses contain rendered
+    # profile links instead of the original JavaScript calls. Only inspect
+    # cells/tables clearly associated with the roster, never the combat log.
+    roster_candidates = []
+    roster_regions = []
+    for node in soup.find_all(['td', 'th', 'b', 'strong']):
+        label = clean(node.get_text(' ', strip=True)).casefold()
+        if label in ('участники', 'состав боя', 'команда 1:', 'команда 2:', 'команда 1', 'команда 2'):
+            region = node.find_parent('tr') or node.parent
+            if region:
+                roster_regions.append(region)
+                nxt = region.find_next_sibling('tr') if region.name == 'tr' else None
+                if nxt:
+                    roster_regions.append(nxt)
+    for region in roster_regions:
+        for a in region.select('a[href*="user_info.php?log="]'):
+            href = a.get('href', '')
+            raw_name = parse_qs(urlparse(href).query).get('log', [''])[0]
+            name = valid_roster_nick(raw_name or a.get_text(' ', strip=True))
+            if name:
+                roster_candidates.append(name)
+                participants.setdefault(name.casefold(), {'name': name, 'level': None, 'team': None})
+
+    # Give the operator enough evidence to diagnose an unexpected response,
+    # without dumping the entire page or the full combat log into the UI.
+    keyword_samples = {}
+    for term in ('Участники', 'Команда 1', 'Команда 2', 'getUserInfo', 'user_info.php', 'Ход боя'):
+        pos = source_html.casefold().find(term.casefold())
+        if pos >= 0:
+            keyword_samples[term] = clean(source_html[max(0, pos-220):pos+520])[:760]
+    script_samples = [clean(sc.get_text(' ', strip=False))[:500] for sc in soup.find_all('script') if sc.get_text(strip=True)][:5]
     diagnostics = {
         'roster_heading_found': roster_heading is not None,
         'log_heading_found': log_heading is not None,
@@ -195,6 +230,11 @@ def extract_participants(soup):
         'participant_names': [x['name'] for x in participants.values()],
         'table_count': len(soup.find_all('table')),
         'heading_samples': [x for x in heading_texts if x][:20],
+        'page_title': clean(soup.title.get_text(' ', strip=True)) if soup.title else '',
+        'body_preview': clean(soup.get_text(' ', strip=True))[:900],
+        'keyword_samples': keyword_samples,
+        'script_samples': script_samples,
+        'profile_link_candidates': roster_candidates[:30],
     }
     return list(participants.values()), diagnostics
 
@@ -338,7 +378,7 @@ def parse_battle(url):
     }
     if len(participants) < 2:
         raise BattleParseError(
-            'Страницы боя загружены, но состав не распознан. Диагностика ниже покажет, были ли в HTML вызовы getUserInfo и какие заголовки/таблицы найдены.',
+            'Страницы боя загружены, но состав не распознан. Открой диагностику страницы: там показаны фрагменты HTML, скрипты и ссылки, которые сервер действительно получил.',
             diagnostics
         )
     return fight_id, title, all_events, pages_read, list(participants.values()), diagnostics
