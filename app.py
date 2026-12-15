@@ -233,7 +233,7 @@ def save_battle(fight_id, title, url, events, participant_data):
         if player:
             participants.add(player.id)
     accepted_events = 0
-    for ev in events:
+    for event_index, ev in enumerate(events):
         item = classify_event(ev)
         # Reject the whole event if a supposed participant is actually a sentence fragment.
         roster = {x.get('name', '').casefold() for x in participant_data}
@@ -251,7 +251,11 @@ def save_battle(fight_id, title, url, events, participant_data):
             accepted_events += 1
         for p in (actor, target):
             if p: participants.add(p.id)
-        key = sha256((ev.get('time', '') + '\0' + ev['text']).encode('utf-8')).hexdigest()
+        # Include the stable position in the parsed log: identical actions can
+        # legitimately occur multiple times in one battle. The old key used
+        # only time+text, so repeated actions collided with the UNIQUE constraint.
+        key_source = f"{event_index}\0{ev.get('time', '')}\0{ev['text']}"
+        key = sha256(key_source.encode('utf-8')).hexdigest()
         db.session.add(BattleEvent(battle_id=battle.id, event_key=key, event_time=ev.get('time', ''), raw_text=ev['text'], event_type=item['type'], actor_id=actor.id if actor else None, target_id=target.id if target else None, zone=item['zone'], damage=item['damage'], amount=item['amount'], item_name=item['item']))
     # Fail closed: a battle with no safely identified participants must not pollute the shared DB.
     if len(participants) < 2 or accepted_events == 0:
