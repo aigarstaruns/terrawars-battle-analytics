@@ -24,7 +24,7 @@ DAMAGE_RE = re.compile(r"-\s*(\d+)\s*\[\s*(\d+)\s*/\s*(\d+)\s*\]")
 HEAL_RE = re.compile(r"почувствовал эффект\s+(.+?)\s*\+(\d+)\s*\[", re.I)
 BOOST_GOT_RE = re.compile(r"^(.+?)\s+получил усиление\s+(.+?)(?:\.\s*Длительность|$)", re.I)
 BOOST_USE_RE = re.compile(r"^(.+?)\s+принял\s+(.+?)\s*$", re.I)
-ZONE_RE = r"голову|голова|грудь|корпус|живот|пах|ноги|ногу|ниже пояса"
+ZONE_RE = r"голову|голове|головой|голова|грудь|груди|корпус|корпусе|живот|живота|животе|пах|паха|ноги|ногу|ногам|ногах|ниже пояса"
 # Safety gate: never turn arbitrary fragments of battle text into player records.
 PLAYER_NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9_-]{2,24}$")
 
@@ -88,28 +88,73 @@ def make_page_url(base_url, start):
     q['start'] = [str(start)]
     return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q, doseq=True), p.fragment))
 
+def extract_participants(soup):
+    """Read participants from the explicit team tables' getUserInfo() calls."""
+    participants = {}
+    call_re = re.compile(
+        r'''getUserInfo\(\s*[\"']([^\"']+)[\"']\s*,\s*[\"'](\d+)[\"'].*?\s*,\s*[\"']([12])[\"']\s*,\s*[\"']([^\"']*)[\"']''', re.I | re.S)
+    for script in soup.find_all('script'):
+        source = script.string or script.get_text() or ''
+        for match in call_re.finditer(source):
+            name, level, team, fullnick = match.groups()
+            name = clean(name)
+            if valid_player_name(name):
+                participants[name.casefold()] = {'name': name, 'level': int(level), 'team': int(team)}
+    return list(participants.values())
+
+
 def parse_page(html):
     soup = BeautifulSoup(html, 'html.parser')
-    blocks = []
-    for node in soup.select('td, div, p, tr'):
-        txt = clean(node.get_text(' ', strip=True))
-        if txt and len(txt) > 12 and txt not in blocks:
-            blocks.append(txt)
-    if not blocks:
-        blocks = [clean(x) for x in soup.get_text('\n').splitlines() if clean(x)]
+    participants = extract_participants(soup)
     events, current_time = [], ''
-    keywords = ['получил усиление', 'принял ', 'почувствовал эффект', 'метил', 'зарядил', 'попытался', 'пробил', 'достал', 'увернулся', 'сместился', 'закрыл', 'блок', 'напал на', 'проиграл бой', 'победил']
-    for b in blocks:
-        if TIME_RE.match(b):
-            current_time = b
-        elif any(k in b.lower() for k in keywords):
-            events.append({'time': current_time, 'text': b})
-    unique, seen = [], set()
-    for e in events:
-        key = (e['time'], e['text'])
-        if key not in seen:
-            seen.add(key); unique.append(e)
-    return soup, unique
+    # The real fight log is rendered as <td class="hit"> with one direct
+    # child <span> per action. Do not collect parent div/td text: that merges
+    # several actions and creates fake player names from prose.
+    for cell in soup.select('td.htime, td.hit'):
+        classes = cell.get('class', [])
+        if 'htime' in classes:
+            current_time = clean(cell.get_text(' ', strip=True))
+            continue
+        for action in cell.find_all('span', recursive=False):
+            raw = clean(action.get_text(' ', strip=True))
+            if not raw:
+                continue
+            nick_nodes = action.select('span[class*="cnick"]')
+            names = []
+            for node in nick_nodes:
+                bold = node.find('b')
+                name = clean(bold.get_text(' ', strip=True) if bold else node.get_text(' ', strip=True))
+                if valid_player_name(name) and (not names or names[-1].casefold() != name.casefold()):
+                    names.append(name)
+            damage_node = action.select_one('.strike')
+            damage_match = DAMAGE_RE.search(damage_node.get_text(' ', strip=True)) if damage_node else None
+            marker_classes = {c.lower() for c in action.select('font, span') for c in c.get('class', [])}
+            marker_classes.update(c.lower() for c in action.find_all(class_=True) for c in c.get('class', []))
+            if damage_match:
+                event_type = 'hit'
+            elif action.select_one('.block'):
+                event_type = 'block'
+            elif action.select_one('.evade'):
+                event_type = 'dodge'
+            elif any(word in raw.lower() for word in ('метил', 'зарядил', 'попытался', 'рванулся', 'пробил')):
+                event_type = 'attack_attempt'
+            elif 'проиграл бой' in raw.lower() or 'победил' in raw.lower():
+                event_type = 'result'
+            else:
+                event_type = 'other'
+            zone_match = re.search(r'(' + ZONE_RE + r')', raw, re.I)
+            actor_name = names[0] if names else None
+            target_name = names[1] if len(names) > 1 else None
+            if event_type in ('block', 'dodge') and len(names) > 1:
+                actor_name, target_name = names[1], names[0]
+            events.append({
+                'time': current_time, 'text': raw, 'actor': actor_name,
+                'target': target_name,
+                'type': event_type, 'zone': zone_match.group(1).lower() if zone_match else None,
+                'damage': int(damage_match.group(1)) if damage_match else None,
+                'amount': None, 'item': None,
+            })
+    return soup, events, participants
 
 def parse_battle(url):
     p = urlparse(url)
@@ -119,7 +164,7 @@ def parse_battle(url):
         raise ValueError('Нужна HTTPS-ссылка вида https://terrawars.ru/fight2_info.php?fight_id=...')
     session = requests.Session(); session.headers.update({'User-Agent': UA})
     first_html = get_page(url, session)
-    first_soup, _ = parse_page(first_html)
+    first_soup, _, participants = parse_page(first_html)
     original_start = int(q.get('start', ['0'])[0])
     offsets = {0, original_start}
     for a in first_soup.select('a[href]'):
@@ -129,61 +174,39 @@ def parse_battle(url):
             if qs.get('fight_id', [None])[0] == fight_id:
                 try: offsets.add(int(qs.get('start', ['0'])[0]))
                 except ValueError: pass
-    if len(offsets) == 1: offsets.update(range(20, 201, 20))
     all_events, pages_read, empty_streak = [], 0, 0
     for start in sorted(offsets):
         try:
             html = first_html if start == original_start else get_page(make_page_url(url, start), session)
-            _, ev = parse_page(html); pages_read += 1
+            _, ev, page_participants = parse_page(html); pages_read += 1
+            if page_participants:
+                known = {x['name'].casefold(): x for x in participants}
+                known.update({x['name'].casefold(): x for x in page_participants})
+                participants = list(known.values())
             if ev: all_events.extend(ev); empty_streak = 0
             else: empty_streak += 1
             if empty_streak >= 2 and start >= 40: break
             time.sleep(0.1)
         except requests.RequestException:
             continue
-    seen, deduped = set(), []
-    for e in all_events:
-        key = (e['time'], e['text'])
-        if key not in seen: seen.add(key); deduped.append(e)
+    # Preserve repeated identical actions: in a combat log they may be
+    # separate turns, not duplicates. Only offsets actually linked by the page
+    # are requested, avoiding speculative page fetches.
+    deduped = all_events
     title_text = clean(first_soup.get_text(' ', strip=True))
     m = re.search(r'ИСТОРИЯ БОЯ:\s*#?(\d+)\s*(.*?)(?:Начало боя:|$)', title_text, re.I)
     title = m.group(2).strip() if m else f'Бой #{fight_id}'
-    return fight_id, title, deduped, pages_read
+    return fight_id, title, deduped, pages_read, participants
 
 def classify_event(ev):
-    """Conservative event extraction. Unknown wording is retained as 'other', never guessed."""
-    t, tm = ev['text'], ev.get('time', '')
-    result = {'time': tm, 'text': t, 'type': 'other', 'actor': None, 'target': None, 'zone': None, 'damage': None, 'amount': None, 'item': None}
-    hm = HEAL_RE.search(t)
-    if hm:
-        result.update(type='heal', actor=clean(t.split(' почувствовал эффект', 1)[0]), item=clean(hm.group(1)), amount=int(hm.group(2)))
-        return result
-    bg = BOOST_GOT_RE.search(t)
-    if bg:
-        result.update(type='boost_received', actor=clean(bg.group(1)), item=clean(bg.group(2)))
-        return result
-    bu = BOOST_USE_RE.search(t)
-    if bu:
-        result.update(type='consumable', actor=clean(bu.group(1)), item=clean(bu.group(2)))
-        return result
-    # Recognize an explicit named target and body zone only when wording is unambiguous.
-    hit = re.search(rf'^(.+?)\s+(?:пробил|достал|попал)\s+(.+?)\s+(?:в|по)\s+({ZONE_RE})', t, re.I)
-    dm = DAMAGE_RE.search(t)
-    if hit:
-        result.update(type='hit', actor=clean(hit.group(1)), target=clean(hit.group(2)), zone=hit.group(3).lower())
-        if dm: result['damage'] = int(dm.group(1))
-        return result
-    attempt = re.search(rf'^(.+?)\s+(?:метил|зарядил|попытался.*?)\s+(?:в|по)\s+({ZONE_RE})', t, re.I)
-    if attempt:
-        result.update(type='attack_attempt', actor=clean(attempt.group(1)), zone=attempt.group(2).lower())
-        return result
-    block = re.search(r'^(.+?)\s+(?:поставил блок|заблокировал|закрылся|закрыл удар)', t, re.I)
-    if block:
-        result.update(type='block', actor=clean(block.group(1))); return result
-    dodge = re.search(r'^(.+?)\s+(?:увернулся|ушел корпусом|сместился|отпрыгнул)', t, re.I)
-    if dodge:
-        result.update(type='dodge', actor=clean(dodge.group(1))); return result
-    return result
+    """Use identities and event markers extracted from the original HTML."""
+    return {
+        'time': ev.get('time', ''), 'text': ev['text'],
+        'type': ev.get('type', 'other'), 'actor': ev.get('actor'),
+        'target': ev.get('target'), 'zone': ev.get('zone'),
+        'damage': ev.get('damage'), 'amount': ev.get('amount'),
+        'item': ev.get('item'),
+    }
 
 def valid_player_name(name):
     name = clean(name or '')
@@ -198,19 +221,26 @@ def get_or_create_player(name):
         player = Player(name=key, display_name=name); db.session.add(player); db.session.flush()
     return player
 
-def save_battle(fight_id, title, url, events):
+def save_battle(fight_id, title, url, events, participant_data):
     battle = Battle.query.filter_by(fight_id=str(fight_id)).first()
     if battle:
         return battle, False
     battle = Battle(fight_id=str(fight_id), title=title[:255], source_url=url, event_count=len(events))
     db.session.add(battle); db.session.flush()
     participants = set()
+    for participant in participant_data:
+        player = get_or_create_player(participant.get('name'))
+        if player:
+            participants.add(player.id)
     accepted_events = 0
     for ev in events:
         item = classify_event(ev)
         # Reject the whole event if a supposed participant is actually a sentence fragment.
+        roster = {x.get('name', '').casefold() for x in participant_data}
         actor_name = valid_player_name(item['actor'])
         target_name = valid_player_name(item['target'])
+        if actor_name and actor_name.casefold() not in roster: actor_name = None
+        if target_name and target_name.casefold() not in roster: target_name = None
         if item['actor'] and not actor_name:
             item.update(type='other', actor=None, target=None, zone=None, damage=None, amount=None, item=None)
         elif item['target'] and not target_name:
@@ -226,7 +256,7 @@ def save_battle(fight_id, title, url, events):
     # Fail closed: a battle with no safely identified participants must not pollute the shared DB.
     if len(participants) < 2 or accepted_events == 0:
         db.session.rollback()
-        raise ValueError('Не удалось безопасно определить обоих участников боя. Ничего не сохранено. Нужна проверка HTML журнала и адаптация парсера.')
+        raise ValueError('В HTML не найдены две команды/участника в таблице состава боя. Ничего не сохранено.')
     for pid in participants:
         db.session.add(BattleParticipant(battle_id=battle.id, player_id=pid))
     db.session.commit()
@@ -256,9 +286,9 @@ def index():
     result = None; error = None; url = request.form.get('battle_url', '').strip()
     if request.method == 'POST':
         try:
-            fight_id, title, events, pages = parse_battle(url)
+            fight_id, title, events, pages, participants = parse_battle(url)
             if not events: raise ValueError('Страницы загрузились, но анализатор пока не распознал события журнала.')
-            battle, created = save_battle(fight_id, title, url, events)
+            battle, created = save_battle(fight_id, title, url, events, participants)
             result = {'fight_id': fight_id, 'title': title, 'pages': pages, 'event_count': len(events), 'created': created, 'battle_id': battle.id}
             if not created: flash('Этот бой уже есть в общей базе. Повторно статистика не начислялась.', 'info')
             else: flash('Бой добавлен в общую базу. Профили участников обновлены.', 'success')
